@@ -1,6 +1,6 @@
 # 13-thinking-orb-overlay — WAR ROOM
 
-Stand: 2026-08-20 (Chip-Toggle: Orb an/aus)
+Stand: 2026-08-20 (Chip-Toggle gemergt — Orb an/aus über den Orb-Chip)
 
 ## Zweck
 
@@ -68,12 +68,14 @@ dich repräsentieren").
   -f); Chip: useQuery 5s + useMutation mit FRISCH-Status
   (Agent-Screen-Muster). Tests 28 passed (7 neue), ESM-Check grün, Kopien
   gespiegelt.
+- [x] **GEMERGT auf main (2026-08-20)** — feat/orb-toggle via --no-ff.
+  Cross-Review ausgesetzt (Grok-CLI bekannt defekt), Selbst-Review +
+  Nimar-Live-OK („funktioniert anscheinend“). main gepusht (53a69f3).
 
 ## Erkenntnisse 2026-08-20 (Chip-Toggle)
 
-- Backend braucht Cmd+Q, Chip Hot-Reload-fähig; User will KEINEN Power-
-  Button — der Chip IST der Toggle (Dimmung, title nie). Path = `__slots__`:
-  `_ORB_BIN` selbst patchen, nicht is_file.
+- Backend braucht Cmd+Q, Chip Hot-Reload-fähig; Chip IST der Toggle
+  (Dimmung, title nie); Path=`__slots__` → `_ORB_BIN` patchen.
 - Loopback 8799 = nur /status+/mood; /app-Routen via Bridge (ctx.rest) —
   curl 8799 404 = normal.
 
