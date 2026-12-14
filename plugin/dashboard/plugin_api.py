@@ -90,7 +90,7 @@ def _orb_start() -> None:
 def _orb_stop() -> None:
     subprocess.run(["pkill", "-x", _ORB_PROC], capture_output=True)
 
-_state = {"state": "breathing", "seq": 0, "mood": "calm", "mood_set_at": 0.0, "attention": 0}
+_state = {"state": "breathing", "seq": 0, "at": 0, "mood": "calm", "mood_set_at": 0.0, "attention": 0}
 _lock = threading.Lock()
 _bound = False
 _httpd: ThreadingHTTPServer | None = None
@@ -199,13 +199,30 @@ async def report(request: Request):
     if state not in _ALLOWED:
         return JSONResponse({"ok": False}, status_code=400)
     seq = data.get("seq")
+    at = data.get("at")
+    # Neuer Chip (meldet `at`): Ordnungsgröße ist die ANKUNFTSZEIT hier am Server.
+    # Begründung (live gebissen 2026-12-14, 5.380x 503 "stale"): jedes Fenster /
+    # jede Ansicht ist eine eigene Modul-Instanz mit eigenem seq-Zähler — ein
+    # fensterlokaler seq ist kein globaler Ordnungswert, das zweite Fenster
+    # wurde dauerhaft verworfen. Und eine Client-Uhr taugt auch nicht: falsch
+    # gestellt (Handy ohne NTP, VM) pachtet sie den State oder wird dauerhaft
+    # abgelehnt. Eine Uhr (die des Servers) ordnet, Ankunft = Frische. Die
+    # 5s-Heartbeats korrigieren jede Anomalie binnen Sekunden; loopback-lokal
+    # gibt es keine nennenswerte Nachlieferung, die das verfälschen könnte.
+    has_at = isinstance(at, (int, float)) and not isinstance(at, bool) and at > 0
+    now_ms = int(time.time() * 1000)
     with _lock:
-        if seq is None:
+        if has_at:
+            _state["at"] = float(now_ms)
+            # seq nur nach oben nachführen (Diagnose/Tiebreaker), nie verwerfend.
+            if isinstance(seq, int) and not isinstance(seq, bool) and seq > _state["seq"]:
+                _state["seq"] = seq
+        elif seq is None:
             # Alte Chips ohne seq: nur solange das Fenster noch nie eine seq
             # gesehen hat — danach wäre ein seq-loser Report ein Race-Bruch.
             if _state["seq"] != 0:
                 return _reject("stale")
-        elif not isinstance(seq, int) or seq < _state["seq"]:
+        elif not isinstance(seq, int) or isinstance(seq, bool) or seq < _state["seq"]:
             return _reject("stale")  # Out-of-Order verwerfen
         else:
             _state["seq"] = seq

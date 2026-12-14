@@ -577,12 +577,14 @@ function OrbChip() {
   }, [])
 
   // Status an das Plugin-Backend melden (→ 127.0.0.1:8799 für die Orb-App).
-  // Monotone seq verhindert Out-of-Order-Lügen (Backend übernimmt nur
-  // seq >= letzte) — deterministischer als Abort bei unbekanntem signal-Support.
+  // Ordnung: `at` (gemeinsame Systemuhr) trägt sie — jedes Fenster/Tab hat
+  // seinen EIGENEN seq-Zähler, ein fensterlokaler seq taugt nicht als globaler
+  // Ordnungswert (live gebissen 2026-12-14: zweites Fenster wurde dauerhaft als
+  // "stale" verworfen → 5.380× 503 im Log). seq bleibt Diagnose/Tiebreaker.
   const report = () => {
     const state = deriveState(gateway, busy, awaiting, phaseState)
     const seq = ++_seq
-    const body = { state, seq }
+    const body = { state, seq, at: Date.now() }
     // Attention: genau der Report, der die fertige Antwort begleitet, trägt
     // den Timestamp — einmalig, danach verbraucht. Heartbeat/State-Reports
     // ohne attention lassen im Backend den letzten Wert bestehen; die App

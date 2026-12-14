@@ -51,26 +51,35 @@ dich repräsentieren").
 - [x] Live-Phasen (Gateway-Events), Pin-Indikator, seq-Reload-Lockout-Fix
 - [x] **Mood-Dimension**: Backend `/mood` + mood in `/status`, App-Farben/Speed/Puls/Menü, Tests (12 passed), Build+Sign OK, App neu gestartet (PID läuft)
 - [x] Skill `orb-mood` angelegt (Palette + Verhalten)
-- [x] **Attention-Pulse** (2026-08-19): Chip meldet message.complete →
-  Atem-Signal: Partikel atmen + Farbverlauf rotiert im Uhrzeigersinn
-  (im Glow-Lab iteriert, User-Einstellungen übernommen; Tests 21 passed,
-  Build+Sign OK, App läuft)
-- [x] **GEMERGT auf main (2026-08-19, Abend)** — feat/attention-pulse via
-  --no-ff (main hatte ac98d46 exklusiv). Cross-Review einmalig ausgesetzt
-  (Grok-CLI 7× gescheitert, Nimar-OK); Minors #1/#3/#5 gefixt, #4
-  dokumentiert. Cmd+Q der Desktop-App erledigt (Nimar), Backend-Kopie
-  gespiegelt, main gepusht.
-- [x] **Chip-Toggle** (2026-08-20, User: „keinen Button um die Orb an und aus
-  zu schalten“): **Der Orb-Chip selbst ist der Toggle** — Klick auf den Chip
-  startet/stoppt die native App (User-Korrektur: kein separater Power-Button).
-  App aus = Chip gedimmt (opacity 0.45). Backend `/app/status` (pgrep -x),
-  `/app/start`/`/app/stop` (idempotent, start_new_session, pkill -x — nie
-  -f); Chip: useQuery 5s + useMutation mit FRISCH-Status
-  (Agent-Screen-Muster). Tests 28 passed (7 neue), ESM-Check grün, Kopien
-  gespiegelt.
-- [x] **GEMERGT auf main (2026-08-20)** — feat/orb-toggle via --no-ff.
-  Cross-Review ausgesetzt (Grok-CLI bekannt defekt), Selbst-Review +
-  Nimar-Live-OK („funktioniert anscheinend“). main gepusht (53a69f3).
+- [x] **Attention-Pulse** (2026-08-19): Chip meldet message.complete → Partikel
+  atmen + Farbverlauf rotiert (Glow-Lab-iteriert; 21 Tests, Build+Sign OK).
+  GEMERGT via feat/attention-pulse (Cross-Review ausgesetzt, Grok-CLI defekt).
+- [x] **Chip-Toggle** (2026-08-20, User: „keinen Button um die Orb an und aus zu
+  schalten"): der Orb-Chip SELBST ist der Toggle (`/app/status`, `/app/start`,
+  `/app/stop`, pgrep/pkill -x, nie -f); App aus = Chip gedimmt. GEMERGT via
+  feat/orb-toggle (28 Tests, Nimar-Live-OK, main 53a69f3).
+
+- [ ] **seq-Multi-Fenster-Bug** (2026-12-14): zweites Desktop-Fenster meldete
+  dauerhaft 503 "stale" (5.380× in `desktop.log`), weil der fensterlokale
+  seq-Zähler als globaler Ordnungswert missbraucht wurde. Fix auf Branch
+  `fix/seq-multi-window`: Chip sendet `at` (ms epoch), Backend ordnet nach
+  **Ankunftszeit** (eine Uhr, keine Client-Uhr, kein Fenster-Lockout);
+  seq-Guard bleibt nur für Altchips ohne `at`. 34 pytest + derive grün.
+
+## Erkenntnisse 2026-12-14 (seq / mehrere Fenster)
+
+- **Ein Modul-Globals pro Fenster:** `_seq` lebt pro Modul-Instanz, zwei
+  Fenster haben zwei Zählerstände. Wer seq als gemeinsamen Ordnungswert nutzt,
+  sperrt das Fenster mit dem kleineren Startwert für immer aus (endlose 503,
+  Orb folgt nur einem Fenster). Auch `Date.now() % 1e9` war nur ein Pflaster
+  (läuft alle ~11,6 Tage über → Lockout kehrt zurück).
+- **Client-Uhren taugen nicht als Ordnung** (Handy ohne NTP, VM, schlafender
+  Tab pachten den State oder werden dauerhaft abgelehnt) → die
+  Server-Ankunftszeit ordnet, `at` bleibt Diagnose.
+- **Test-Env-Falle:** `uv run` erbt `VIRTUAL_ENV`/`PYTHONPATH` der Hermes-Session
+  (python3.14, kaputtes `pydantic_core`). Tests laufen mit
+  `env -u VIRTUAL_ENV -u PYTHONPATH uv run --python 3.12 --no-project --with
+  "pytest,httpx,fastapi" pytest tests/ -q`.
 
 ## Erkenntnisse 2026-08-20 (Chip-Toggle)
 
@@ -82,38 +91,27 @@ dich repräsentieren").
 ## Erkenntnisse 2026-08-19 (Build-Lauf)
 
 - Pet-Format verworfen (s. Entscheidungen); Overlay-App = der Weg.
-- `let _ctx = null`-Deklaration NACH erstem Patch vergessen → Toast `_ctx is
-  not defined` (Relikt, Harness beweist: Code grün). Hot-Reload lädt nach
-  Load-Fehler offenbar nicht automatisch neu — App-Neustart nötig.
-- Config-yaml-Write: Hermes-Parser blockt Inline-Edit; Lösung: Skript-Datei +
-  `uv run --with pyyaml`. Backup `config.yaml.bak-thinking-orb`.
-- Statusbar-Items sind AX-unsichtbar (auch „Voice aus" fehlt im Baum) —
-  Chip-Nachweis nur über Harness/Vision/User-Blick.
-- swiftc: Parameter `pow` schattiert globale pow() → umbenennen.
-- **ConnectionState = 'idle'|'connecting'|'open'|'closed'|'error'** — der
-  Gateway ist bei Verbindung `'open'`, NICHT 'connected'! Fehlender Check
-  zeigte dauerhaft „connecting". Fix: `['open','connected','online']`.
-- **seq-Reload-Lockout (Killer-Pitfall):** Modul-Globals (Plugin) starten bei
-  jedem Reload bei 0 → Backend (seq-Guard) verwirft ALLE Reports als stale →
-  Orb friert dauerhaft ein, Chip läuft live weiter („anderer State").
-  Fix: Zähler-Start hoch (`Date.now() % 1e9`) + 5s-Heartbeat im Chip.
-- Unified-Log-Debugging: NSLog wird als `<private>` redacted — `print()`
-  (stderr) + App mit Log-Datei starten ist der verlässliche Debug-Weg.
-- **Mood-Farb-Logik**: Ink-Look bleibt — brightness = `dark ? 1-w : w`
-  (Dark = helle Tinte, Light = dunkle Tinte), nur Farbton statt Grau.
-  Nachgebessert: Dark `0.4+0.6·(1-w)`, Light `0.3+0.7·w` (Sättigung dunkelt
-  ab — Kurve kompensiert).
-- **NSColor(hue:) erwartet 0-1, NICHT Grad** (live gebissen, 2026-08-19):
-  hue=218 Grad → mod 1 = 0 → Rot statt Blau; Orb wirkte auf dunklem Grund
-  schwarz. Fix `hue/360` — von Nimar visuell bestätigt („jetzt passt die
-  Farbe").
-- `/mood` ohne seq-Guard (bewusst): mood ist kein Rennen, letzter bewusster
-  Schreib gewinnt; state-Reports dürfen mood nie überschreiben (getestet).
-- **Backend-Änderung = Kopie spiegeln + Cmd+Q** (live gebissen 2026-08-19):
-  `~/.hermes/plugins/thinking-orb/dashboard/plugin_api.py` ist eine KOPIE —
-  nur Repo patchen reicht nicht, der serve-Prozess lädt die Kopie. Erst
-  `cp plugin/dashboard/plugin_api.py ~/.hermes/plugins/...` (+ `__pycache__`
-  löschen), DANN Cmd+Q. Symptom sonst: /status ohne mood, POST /mood 501.
+- **Hot-Reload lädt nach einem Load-Fehler nicht neu** → App-Neustart nötig
+  (`let _ctx = null` erst nach dem ersten Patch deklariert → Toast).
+- Config-yaml inline editieren blockt der Hermes-Parser: Skript-Datei +
+  `uv run --with pyyaml` (Backup `config.yaml.bak-thinking-orb`).
+- Statusbar-Items sind AX-unsichtbar — Chip-Nachweis nur Harness/Vision/Blick.
+- swiftc: Parameter `pow` schattet globale pow() → umbenennen.
+- **ConnectionState ist `'open'`, nicht `'connected'`** (idle|connecting|open|
+  closed|error) → Check auf `['open','connected','online']`.
+- **seq-Guard vs. Modul-Globals:** Reload startet den Zähler bei 0 → alle
+  Reports stale, Orb friert. Pflaster: `Date.now() % 1e9` + 5s-Heartbeat;
+  mit `at` (2026-12-14) strukturell erledigt.
+- NSLog wird als `<private>` redacted — `print()` (stderr) + Log-Datei nutzen.
+- **Mood-Farben:** Ink-Look bleibt, brightness = `dark ? 1-w : w`; Dark
+  `0.4+0.6·(1-w)`, Light `0.3+0.7·w` (Sättigung dunkelt ab — Kurve kompensiert).
+- **NSColor(hue:) erwartet 0-1, NICHT Grad** (0-1, sonst Rot statt Blau;
+  Fix `hue/360`, von Nimar visuell bestätigt).
+- `/mood` ohne seq-Guard (bewusst): letzter bewusster Schreib gewinnt,
+  state-Reports fassen mood nie an (getestet).
+- **Backend-Änderung = Kopie spiegeln + Cmd+Q:** die Datei unter
+  `~/.hermes/plugins/thinking-orb/dashboard/` ist eine KOPIE (`cp` +
+  `__pycache__` löschen) — Symptom sonst: /status ohne mood, POST /mood 501.
 - `send_error(404)` liefert HTML — Test-Helper parst JSON tolerant.
 
 ## Erkenntnisse 2026-08-19 (Attention-Pulse)
