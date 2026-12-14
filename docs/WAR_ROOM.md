@@ -58,9 +58,9 @@ dich repräsentieren").
   `/app/stop`, pgrep/pkill -x, nie -f; `useQuery` 5s + `useMutation` mit
   FRISCH-Status); App aus = Chip gedimmt. GEMERGT per --no-ff (28 Tests,
   Nimar-Live-OK, main 53a69f3), Cross-Review ausgesetzt (Grok-CLI defekt).
-- [ ] **seq-Multi-Fenster-Bug** (2026-12-14): zweites Desktop-Fenster meldete
-  dauerhaft 503 "stale" (5.380× in `desktop.log`) — der fensterlokale seq-Zähler
-  wurde gegen einen globalen geprüft. Branch `fix/seq-multi-window`: Chip sendet
+- [x] **seq-Multi-Fenster-Bug** (2026-12-14, gemergt als 75b3aca-Kette): zweites
+  Desktop-Fenster meldete dauerhaft 503 "stale" (5.380× in `desktop.log`) — der
+  fensterlokale seq-Zähler wurde gegen einen globalen geprüft. Chip sendet
   `cid`, Backend führt seq-Guard **pro Client** + TTL 12 s und veröffentlicht die
   Zusammenführung **deterministisch nach Rang** (composing > solving > searching
   > working > connecting > listening > breathing). 44 pytest + deriveState grün.

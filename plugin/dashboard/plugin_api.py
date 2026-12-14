@@ -121,7 +121,8 @@ _CLIENT_TTL_S = 12.0
 # meldet": die spezifischste Aktivität gewinnt, sonst würde jeder Heartbeat des
 # ungenaueren Fensters die bessere Phase überschreiben (Flattern im
 # Heartbeat-Takt, Grok-Review 2026-12-14). Niedriger Rang = gewinnt.
-# composing > solving > searching > working bildet die Präzision der Ableitung ab
+# Die Ordnung folgt der Präzision der Ableitung, nicht der Wichtigkeit:
+# composing > solving > searching > working bildet sie ab
 # (Antwort schreiben ist spezifischer als "busy"). Bewusste Entscheidung:
 # "working" schlägt "listening" — ein Fenster, das den Agent arbeiten sieht, sagt
 # mehr als eines, das auf eine Freigabe wartet.
@@ -159,8 +160,8 @@ def _decay_mood() -> None:
 
 def _merge_state(now: float) -> tuple[str, str | None]:
     """State über alle lebenden Clients: spezifischste Aktivität gewinnt, bei
-    gleichem Rang der jüngste Report. Liefert (state, gewinnende cid) — die cid
-    entscheidet, wessen attention-Signal zählt. Muss unter _lock laufen."""
+    gleichem Rang der jüngste Report. Liefert (state, gewinnende cid); die cid
+    dient nur der Diagnose — attention hängt bewusst NICHT daran. Unter _lock."""
     for cid, c in list(_clients.items()):
         if now - c["seen"] > _CLIENT_TTL_S:
             del _clients[cid]
