@@ -492,6 +492,8 @@ let _ctx = null
 // Reload-fest: Modul-Globals starten bei jedem Plugin-Reload neu — ein
 // Zähler ab 0 wäre nach jedem Reload kleiner als der Backend-Stand und alle
 // Reports würden als "stale" verworfen (Orb friert ein). Start hoch statt 0.
+// Startwert hoch statt 0: der Zähler lebt pro Fenster, ein Neustart darf nicht
+// mit 0 beginnen (sonst sah der alte globale Guard alles als Out-of-Order).
 let _seq = Date.now() % 1000000000
 // Client-ID dieser Modul-Instanz (ein Fenster/Tab = ein Client). Der Backend-
 // seq-Guard läuft PRO Client: ein fensterlokaler Zähler gegen einen globalen zu

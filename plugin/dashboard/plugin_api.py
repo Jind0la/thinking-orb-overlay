@@ -18,10 +18,12 @@ Regeln (Review #2, Grok; Mehr-Fenster-Überarbeitung 2026-12-14):
   SPEZIFISCHSTE Aktivität gewinnt (_ACTIVE_RANK — composing > solving >
   searching > working, connecting zuerst), nicht "wer zuletzt meldete"; sonst
   überschreibt jeder Heartbeat des ungenaueren Fensters die bessere Phase.
-- Altchips ohne `cid` laufen als Client `__legacy__` mit demselben per-Client-
-  seq-Guard; ohne seq dürfen sie nur melden, solange sie nie eine seq hatten.
-- `attention` (Puls bei fertiger Antwort) zählt nur vom Client, dessen State den
-  Merge gewinnt — zwei Fenster mit derselben Antwort pulsieren sonst doppelt.
+- Altchips ohne `cid` laufen als EIN gemeinsamer Client `__legacy__` ohne
+  seq-Ordering: mehrere alte Fenster teilen die Identität, ein Guard wäre dort
+  genau der Lockout-Bug. Ohne seq meldet jeder Client als eigener Eintrag.
+- `attention` (Puls bei fertiger Antwort) ist vom Merge entkoppelt und wird über
+  `_ATTENTION_DEDUPE_MS` dedupliziert: mehrere Fenster melden dieselbe Antwort
+  mit Millisekunden-Abstand, ein deutlich neuerer Timestamp ist eine neue.
 - Der Orb lügt nie: ohne gültigen Report bleibt der letzte State bestehen.
 
 Mood-Dimension (2026-08-19): Der Orb zeigt neben der Aktivität auch eine
@@ -104,6 +106,10 @@ def _orb_stop() -> None:
 _state = {"state": "breathing", "mood": "calm", "mood_set_at": 0.0, "attention": 0}
 # Ein Eintrag pro meldendem Client: {"seq": int, "state": str, "seen": float}
 _clients: dict[str, dict] = {}
+# Ein Puls pro fertiger Antwort: mehrere Fenster melden denselben
+# message.complete mit Millisekunden-Abstand. Alles innerhalb dieses Fensters gilt
+# als dasselbe Ereignis (die App pollt /status im Sekundentakt).
+_ATTENTION_DEDUPE_MS = 3000
 # Client ohne `cid` (Altchip) läuft als eigener Eintrag — so überschreibt er den
 # zusammengeführten State nicht direkt, sondern wird wie jeder andere gemergt.
 _CLIENT_LEGACY = "__legacy__"
@@ -115,15 +121,19 @@ _CLIENT_TTL_S = 12.0
 # meldet": die spezifischste Aktivität gewinnt, sonst würde jeder Heartbeat des
 # ungenaueren Fensters die bessere Phase überschreiben (Flattern im
 # Heartbeat-Takt, Grok-Review 2026-12-14). Niedriger Rang = gewinnt.
-# connecting zuerst: eine kaputte Gateway-Verbindung ist die wichtigere Wahrheit
-# als "ich arbeite gerade". composing > solving > searching > working bildet die
-# Präzision der Ableitung ab (Antwort schreiben ist spezifischer als "busy").
+# composing > solving > searching > working bildet die Präzision der Ableitung ab
+# (Antwort schreiben ist spezifischer als "busy"). Bewusste Entscheidung:
+# "working" schlägt "listening" — ein Fenster, das den Agent arbeiten sieht, sagt
+# mehr als eines, das auf eine Freigabe wartet.
 _ACTIVE_RANK = {
-    "connecting": 0,
-    "composing": 1,
-    "solving": 2,
-    "searching": 3,
-    "working": 4,
+    "composing": 0,
+    "solving": 1,
+    "searching": 2,
+    "working": 3,
+    # connecting erst NACH echter Arbeit: `gateway` wird pro Fenster abgeleitet,
+    # ein Fenster mit abgerissenem Gateway darf echte Arbeit eines anderen nicht
+    # überdecken (Review 3). Gegenüber listening/breathing gewinnt es.
+    "connecting": 4,
     "listening": 5,
     "weaving": 6,
     "shaping": 6,
@@ -267,7 +277,14 @@ async def report(request: Request):
     now = time.monotonic()
     with _lock:
         current = _clients.get(client_id)
-        if isinstance(seq, int) and not isinstance(seq, bool):
+        if client_id == _CLIENT_LEGACY:
+            # Altchip-Identität: mehrere alte Fenster TEILEN sie, also lässt sich
+            # nicht pro Fenster ordnen. Ein seq-Guard hier wäre genau der
+            # Lockout-Bug (5.380× 503, 2026-12-14) — deshalb ohne Ordering mergen.
+            # Relevanz ist ohnehin gering: Chip und Backend werden zusammen
+            # ausgeliefert, echte Altchips gibt es praktisch nicht.
+            seq = seq if isinstance(seq, int) and not isinstance(seq, bool) else 0
+        elif isinstance(seq, int) and not isinstance(seq, bool):
             # Innerhalb EINES Clients bleibt der harte Guard (Vertrag):
             # Out-of-Order → 503. Zwischen Clients wird nicht verglichen — ein
             # fensterlokaler Zähler gegen einen globalen zu prüfen hat das
@@ -275,23 +292,22 @@ async def report(request: Request):
             if current is not None and seq < current["seq"]:
                 return _reject("stale")
         else:
-            # Ohne gültige seq gibt es keinen Ordnungswert. Nur ein Client, der
-            # noch NIE eine seq geliefert hat (Altchip), darf ohne seq melden —
-            # sonst umginge ein seq-loser Report den Guard dieses Clients.
-            if seq is not None or (current is not None and current["seq"] != 0):
-                return _reject("stale")
+            # Ohne seq kein Ordnungswert — als eigener Client ohne Ordering führen
+            # (der Merge ist rangbasiert, also unabhängig von der Ankunft).
             seq = 0
         _clients[client_id] = {"seq": seq, "state": state, "seen": now}
-        merged, winner = _merge_state(now)
-        _state["state"] = merged
-        # Attention-Signal (Antwort final geschrieben): nur der Client, dessen
-        # State den Merge gewinnt, darf pulsen — sonst pulst der Orb doppelt,
-        # wenn zwei Fenster dieselbe fertige Antwort sehen.
+        _state["state"] = _merge_state(now)[0]
+        # Attention-Signal (Antwort final geschrieben): bewusst NICHT an den
+        # Merge-Gewinner gekoppelt — sonst verschluckt ein Fenster mit "besserem"
+        # State die fertige Antwort des anderen. Dedupe stattdessen über die Zeit:
+        # beide Fenster sehen denselben message.complete mit ms-Abstand, ein
+        # deutlich neuerer Timestamp bedeutet eine neue Antwort (Review 3).
         att = data.get("attention")
         # bool ist kein Signal (Review-Minor #5): True ist int-Subclass,
         # würde sonst als 1 durchrutschen.
-        if (winner == client_id and isinstance(att, (int, float))
-                and not isinstance(att, bool) and att > 0):
+        if (isinstance(att, (int, float)) and not isinstance(att, bool) and att > 0
+                and (_state["attention"] == 0
+                     or att > _state["attention"] + _ATTENTION_DEDUPE_MS)):
             _state["attention"] = att
     return {"ok": True}
 

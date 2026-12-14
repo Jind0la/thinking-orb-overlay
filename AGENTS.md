@@ -38,8 +38,15 @@ Stack: Swift (Cocoa/CoreGraphics, kein Xcode-Projekt — `native/build-app.sh`)
   fensterlokaler Zähler gegen einen globalen zu prüfen sperrt das zweite
   Fenster dauerhaft aus (5.380× 503, 2026-12-14).
 - **Mehrere Fenster:** der veröffentlichte State ist die Zusammenführung aller
-  lebenden Clients (TTL 20 s): Agent-Aktivität schlägt Leerlauf, sonst gewinnt
-  der jüngste Report — kein Flattern zwischen zwei Fenstern.
+  lebenden Clients (TTL 12 s) — **deterministisch nach Rang**, nicht nach
+  Ankunftszeit: composing > solving > searching > working > connecting >
+  listening > weaving/shaping > breathing. Dadurch kein Flattern zwischen zwei
+  Fenstern, auch nicht innerhalb einer Stufe. Bewusst: `working` schlägt
+  `listening` (echte Arbeit ist die stärkere Aussage), `connecting` steht unter
+  `working` (ein Fenster mit abgerissenem Gateway darf echte Arbeit nicht
+  überdecken), aber über `listening`/`breathing`.
+- **Altchips (ohne `cid`)** laufen als ein gemeinsamer Client ohne seq-Ordering —
+  ein globaler Guard dort wäre der Lockout-Bug.
 - Fenster: rahmenlos, transparent, kein Focus-Steal (`orderFrontRegardless`),
   Escape-Hatch über Menübar-Icon (Durchklick-Toggle ist sonst Lockout).
 - Manueller State im Menü pinnt; „Live folgen" gibt an den Poller zurück.

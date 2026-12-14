@@ -26,14 +26,13 @@ dich repräsentieren").
   morphen weich (0,8s Smoothstep, gleiche Kurve wie State-Morph).
   **Zeiten (User-Korrektur: „Erröten hält keine 15 Minuten!"):** Emotionen
   sind Momentaufnahmen — embarrassed 90s, shy/annoyed 2 min, joyful/playful
-  3 min, thoughtful/aroused 5 min. Untergrenze = Sichtbarkeit (~90s);
-  alles Längere wird per Refresh genährt.
+  3 min, thoughtful/aroused 5 min (Untergrenze ~90s, Längeres per Refresh genährt).
 - **Pet-System verworfen** (2026-08-19): max. 6 Frames/State @ 1100ms ≈ 5,4 fps
   — der Orb lebt von 60fps-Partikelbewegung. Nur Overlay-App liefert „wirklich
   3D und flüssig". User-Go: „Ja mach!"
 - **Status-Bridge:** JS-Plugin (Chip) meldet busy/awaitingResponse/gateway per
-  POST an das neue Plugin-Backend; das Backend cached den Status und servt ihn
-  auf `127.0.0.1:8799/status` (Loopback-only, kein Auth — wie MJPEG auf 8788).
+  POST ans Plugin-Backend; das cachte den Status und servt ihn auf
+  `127.0.0.1:8799/status` (Loopback-only, kein Auth — wie MJPEG auf 8788).
 - **Signing:** vorhandene Identität „Agent Screen Dev" (keine TCC-Rechte nötig,
   kein Screen-Recording; ad-hoc vermeiden).
 - **Fenster:** `.borderless`, `backgroundColor = .clear`, `isOpaque = false`,
@@ -62,11 +61,11 @@ dich repräsentieren").
 - [ ] **seq-Multi-Fenster-Bug** (2026-12-14): zweites Desktop-Fenster meldete
   dauerhaft 503 "stale" (5.380× in `desktop.log`) — der fensterlokale seq-Zähler
   wurde gegen einen globalen geprüft. Branch `fix/seq-multi-window`: Chip sendet
-  `cid`, Backend führt seq-Guard **pro Client** + Client-TTL 12 s und
-  veröffentlicht die Zusammenführung **deterministisch nach Rang** (composing >
-  solving > searching > working > listening > breathing; connecting zuerst).
-  41 pytest + deriveState grün. Review 1 (Opus) fand Flattern + still akzeptiertes
-  Out-of-Order, Review 2 (Grok) Flattern IM Aktiv-Rang → beides umgebaut.
+  `cid`, Backend führt seq-Guard **pro Client** + TTL 12 s und veröffentlicht die
+  Zusammenführung **deterministisch nach Rang** (composing > solving > searching
+  > working > connecting > listening > breathing). 44 pytest + deriveState grün.
+  Drei Review-Runden (Opus/Grok/Opus): Flattern im Aktiv-Rang, connecting zu
+  hoch, attention doppelt/verloren, Altchip-Guard = Lockout → alles umgebaut.
 
 ## Erkenntnisse 2026-12-14 (seq / mehrere Fenster)
 
@@ -75,12 +74,13 @@ dich repräsentieren").
   sperrt das Fenster mit dem kleineren Startwert für immer aus (endlose 503,
   Orb folgt nur einem Fenster). `Date.now() % 1e9` war nur ein Pflaster (läuft
   alle ~11,6 Tage über → Lockout kehrt zurück).
-- **Weder Client-Uhr noch Ankunftszeit ordnen sauber:** „letzte Ankunft
-  gewinnt" flattert, sobald zwei Fenster unterschiedlich präzise ableiten
-  (`busy` ist pro Fenster, `phaseState` ein Modul-Zähler). Ordnung läuft **pro
-  Client** (cid + seq); der Merge ist **rangbasiert und deterministisch**, nicht
-  ankunftsabhängig — auch innerhalb der Aktiv-Stufe (composing > solving >
-  searching > working).
+- **„Letzte Ankunft gewinnt" flattert**, sobald zwei Fenster unterschiedlich
+  präzise ableiten (`busy` pro Fenster, `phaseState` Modul-Zähler) — der Merge
+  muss **rangbasiert und deterministisch** sein, auch innerhalb der Aktiv-Stufe
+  (composing > solving > searching > working). Altchips teilen EINE Identität:
+  dort kein seq-Guard (sonst Lockout). `attention` über ein Zeitfenster
+  deduplizieren, nicht am Merge-Gewinner festmachen (sonst geht die fertige
+  Antwort eines Fensters verloren bzw. pulst doppelt).
 - **Test-Env-Falle:** `uv run` erbt `VIRTUAL_ENV`/`PYTHONPATH` der Hermes-Session
   (python3.14, kaputtes `pydantic_core`) → `env -u VIRTUAL_ENV -u PYTHONPATH uv
   run --python 3.12 --no-project --with "pytest,httpx,fastapi" pytest tests/ -q`.
