@@ -493,6 +493,10 @@ let _ctx = null
 // Zähler ab 0 wäre nach jedem Reload kleiner als der Backend-Stand und alle
 // Reports würden als "stale" verworfen (Orb friert ein). Start hoch statt 0.
 let _seq = Date.now() % 1000000000
+// Client-ID dieser Modul-Instanz (ein Fenster/Tab = ein Client). Der Backend-
+// seq-Guard läuft PRO Client: ein fensterlokaler Zähler gegen einen globalen zu
+// prüfen hat das zweite Fenster dauerhaft als "stale" ausgesperrt (2026-12-14).
+const _cid = 'w' + Date.now().toString(36).slice(-5) + Math.random().toString(36).slice(2, 8)
 
 // Live-Phasen aus Gateway-Events: macht searching/solving/composing/listening
 // automatisch erreichbar, nicht nur working/breathing. Events sind global
@@ -577,14 +581,13 @@ function OrbChip() {
   }, [])
 
   // Status an das Plugin-Backend melden (→ 127.0.0.1:8799 für die Orb-App).
-  // Ordnung: `at` (gemeinsame Systemuhr) trägt sie — jedes Fenster/Tab hat
-  // seinen EIGENEN seq-Zähler, ein fensterlokaler seq taugt nicht als globaler
-  // Ordnungswert (live gebissen 2026-12-14: zweites Fenster wurde dauerhaft als
-  // "stale" verworfen → 5.380× 503 im Log). seq bleibt Diagnose/Tiebreaker.
+  // `cid` + monotoner `seq`: das Backend ordnet Reports pro Client, führt die
+  // States aller lebenden Fenster zusammen (Aktivität vor Leerlauf) und lehnt
+  // nur echte Out-of-Order-Reports desselben Fensters ab.
   const report = () => {
     const state = deriveState(gateway, busy, awaiting, phaseState)
     const seq = ++_seq
-    const body = { state, seq, at: Date.now() }
+    const body = { state, seq, cid: _cid }
     // Attention: genau der Report, der die fertige Antwort begleitet, trägt
     // den Timestamp — einmalig, danach verbraucht. Heartbeat/State-Reports
     // ohne attention lassen im Backend den letzten Wert bestehen; die App

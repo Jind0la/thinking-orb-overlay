@@ -8,6 +8,7 @@ _bound gezielt; eine Autouse-Fixture isoliert _state/_seq/_bound zwischen
 den Tests (Definitionsreihenfolge-unabhängig).
 """
 import json
+import os
 import sys
 import threading
 import time
@@ -15,6 +16,8 @@ import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+
+os.environ["THINKING_ORB_DISABLE_LOOPBACK"] = "1"  # kein Bind auf 8799 im Test
 
 import pytest
 from fastapi import FastAPI
@@ -32,11 +35,13 @@ client = TestClient(_app)
 def isolated_backend_state():
     """Jeder Test startet mit bekanntem Zustand — keine Reihenfolge-Lotterie."""
     with plugin_api._lock:
-        plugin_api._state = {"state": "breathing", "seq": 0, "at": 0, "mood": "calm", "mood_set_at": 0.0, "attention": 0}
+        plugin_api._state = {"state": "breathing", "seq": 0, "mood": "calm", "mood_set_at": 0.0, "attention": 0}
+        plugin_api._clients.clear()
         plugin_api._bound = True
     yield
     with plugin_api._lock:
-        plugin_api._state = {"state": "breathing", "seq": 0, "at": 0, "mood": "calm", "mood_set_at": 0.0, "attention": 0}
+        plugin_api._state = {"state": "breathing", "seq": 0, "mood": "calm", "mood_set_at": 0.0, "attention": 0}
+        plugin_api._clients.clear()
         plugin_api._bound = True
 
 
@@ -87,74 +92,87 @@ def test_report_without_seq_compat_window():
     assert r.json() == {"ok": False, "error": "stale"}
 
 
-def _now_ms() -> int:
-    return int(time.time() * 1000)
+def test_two_clients_do_not_lock_each_other_out():
+    """Zwei Fenster (je eigene cid, je eigener seq-Zähler): keins wird ausgesperrt.
 
-
-def test_report_two_windows_independent_counters_both_accepted():
-    """Zwei Fenster, je eigener seq-Zähler: KEINS darf dauerhaft 503 kassieren.
-
-    Live gebissen 2026-12-14: das zweite Fenster (eigene Modul-Instanz, eigener
-    seq-Startwert) meldete endlos → 5.380× 503 "stale" in desktop.log, weil der
-    fensterlokale seq als globaler Ordnungswert missbraucht wurde.
+    Live gebissen 2026-12-14: 5.380× 503 "stale", weil ein fensterlokaler seq
+    gegen einen globalen geprüft wurde — das zweite Fenster war faktisch tot.
     """
-    t = _now_ms()
-    r1 = client.post("/report", json={"state": "working", "seq": 900_000_001, "at": t})
-    assert r1.status_code == 200
-    # zweites Fenster: kleinerer Zähler, aber jüngere Uhr → muss durchgehen
-    r2 = client.post("/report", json={"state": "searching", "seq": 500, "at": t + 500})
-    assert r2.status_code == 200
+    assert client.post("/report", json={"state": "working", "seq": 900_000_001, "cid": "win-a"}).status_code == 200
+    assert client.post("/report", json={"state": "working", "seq": 500, "cid": "win-b"}).status_code == 200
     with plugin_api._lock:
-        assert plugin_api._state["state"] == "searching"
-        assert plugin_api._state["seq"] == 900_000_001  # nur nach oben nachgeführt
-    # und Fenster 1 darf weiter melden — kein Lockout
-    r3 = client.post("/report", json={"state": "solving", "seq": 900_000_002, "at": t + 1000})
-    assert r3.status_code == 200
+        assert plugin_api._clients["win-a"]["seq"] == 900_000_001
+        assert plugin_api._clients["win-b"]["seq"] == 500
+
+
+def test_same_client_out_of_order_is_still_hard_503():
+    """Vertrag: innerhalb EINES Clients bleibt Out-of-Order hart 503 (Review B2)."""
+    assert client.post("/report", json={"state": "working", "seq": 11, "cid": "win-a"}).status_code == 200
+    r = client.post("/report", json={"state": "breathing", "seq": 10, "cid": "win-a"})
+    assert r.status_code == 503
+    assert r.json() == {"ok": False, "error": "stale"}
     with plugin_api._lock:
-        assert plugin_api._state["state"] == "solving"
+        assert plugin_api._state["state"] == "working"
+        assert plugin_api._clients["win-a"]["state"] == "working"
 
 
-def test_report_old_client_clock_is_not_rejected():
-    """Ein Report mit alter/falscher Client-Uhr wird NICHT verworfen (Ankunft ordnet).
+def test_client_without_seq_is_rejected():
+    """Ohne gültige seq gibt es keinen Ordnungswert — harte 503, kein Raten."""
+    r = client.post("/report", json={"state": "working", "cid": "win-a"})
+    assert r.status_code == 503
+    assert r.json() == {"ok": False, "error": "stale"}
 
-    Bewusst: eine Uhr, die hinterherhängt (Handy ohne NTP, VM, schlafender Tab),
-    darf kein Fenster/Gerät dauerhaft aussperren — genau das war der Bug vom
-    2026-12-14. Der 5s-Heartbeat korrigiert die Anzeige binnen Sekunden.
-    """
-    t = _now_ms()
-    assert client.post("/report", json={"state": "working", "seq": 10, "at": t}).status_code == 200
-    r = client.post("/report", json={"state": "breathing", "seq": 11, "at": t - 10_000})
-    assert r.status_code == 200
+
+def test_merge_active_beats_idle_in_any_order():
+    """Fenster A arbeitet, B ist leer → der Orb zeigt Arbeit, egal wer zuletzt
+    meldet (Review B1: kein Flattern zwischen zwei Fenstern)."""
+    assert client.post("/report", json={"state": "working", "seq": 1, "cid": "win-a"}).status_code == 200
+    assert client.post("/report", json={"state": "breathing", "seq": 1, "cid": "win-b"}).status_code == 200
     with plugin_api._lock:
-        assert plugin_api._state["state"] == "breathing"   # letzte Ankunft gewinnt
-        assert plugin_api._state["at"] >= t                # Serverzeit, nicht Client-Zeit
-
-
-def test_report_jittered_clock_is_accepted():
-    """Timer-Jitter (1s hinter der Serverzeit): kein 503, State übernommen."""
-    t = _now_ms()
-    assert client.post("/report", json={"state": "working", "seq": 10, "at": t}).status_code == 200
-    r = client.post("/report", json={"state": "searching", "seq": 11, "at": t - 1000})
-    assert r.status_code == 200
+        assert plugin_api._state["state"] == "working"
+    # B meldet erneut leer, A schweigt → bleibt working
+    assert client.post("/report", json={"state": "breathing", "seq": 2, "cid": "win-b"}).status_code == 200
     with plugin_api._lock:
-        assert plugin_api._state["state"] == "searching"
-
-
-def test_report_future_client_clock_cannot_poison_state():
-    """Client-Uhr +1h darf weder den State pachten noch in die Zukunft schreiben."""
-    future = _now_ms() + 3_600_000
-    assert client.post("/report", json={"state": "working", "seq": 1, "at": future}).status_code == 200
-    with plugin_api._lock:
-        assert plugin_api._state["at"] < future  # Serverzeit, nicht Client-Zeit
-    # normale Uhr danach übernimmt wieder
-    r = client.post("/report", json={"state": "listening", "seq": 2, "at": _now_ms()})
-    assert r.status_code == 200
+        assert plugin_api._state["state"] == "working"
+    # A wird idle, B wartet auf Eingabe → jüngster Report derselben Rangstufe
+    assert client.post("/report", json={"state": "breathing", "seq": 2, "cid": "win-a"}).status_code == 200
+    assert client.post("/report", json={"state": "listening", "seq": 3, "cid": "win-b"}).status_code == 200
     with plugin_api._lock:
         assert plugin_api._state["state"] == "listening"
 
 
-def test_report_seq_only_without_at_keeps_old_guard():
-    """Altchip (seq, kein at) behält den bisherigen harten seq-Guard."""
+def test_dead_client_state_expires_after_ttl():
+    """Ein Fenster, das 20 s schweigt, darf den Orb nicht festhalten."""
+    assert client.post("/report", json={"state": "working", "seq": 1, "cid": "win-a"}).status_code == 200
+    assert client.post("/report", json={"state": "breathing", "seq": 1, "cid": "win-b"}).status_code == 200
+    with plugin_api._lock:
+        assert plugin_api._state["state"] == "working"          # A arbeitet
+        plugin_api._clients["win-a"]["seen"] -= plugin_api._CLIENT_TTL_S + 1  # A verstummt
+    server, base = _mood_server()
+    try:
+        with urllib.request.urlopen(f"{base}/status", timeout=3) as resp:
+            body = json.loads(resp.read())
+        assert body["state"] == "breathing"                      # A ist raus, B gewinnt
+    finally:
+        server.shutdown()
+        server.server_close()
+    with plugin_api._lock:
+        assert "win-a" not in plugin_api._clients                # wirklich aussortiert
+
+
+def test_merge_without_any_client_is_breathing():
+    """/status ohne lebende Clients bleibt neutral."""
+    server, base = _mood_server()
+    try:
+        with urllib.request.urlopen(f"{base}/status", timeout=3) as resp:
+            assert json.loads(resp.read())["state"] == "breathing"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_legacy_chip_without_cid_keeps_global_guard():
+    """Altchip (seq, keine cid) behält den alten globalen Guard (Vertrag)."""
     with plugin_api._lock:
         plugin_api._state["seq"] = 10
     r = client.post("/report", json={"state": "working", "seq": 5})
@@ -162,20 +180,17 @@ def test_report_seq_only_without_at_keeps_old_guard():
     assert r.json() == {"ok": False, "error": "stale"}
 
 
-def test_report_bool_seq_is_rejected_and_bool_at_ignored():
-    """bool ist int-Subclass: True als seq → 503; True als at → kein Ordnungswert."""
-    r = client.post("/report", json={"state": "working", "seq": True, "at": True})
-    assert r.status_code == 503
-    with plugin_api._lock:
-        assert plugin_api._state["state"] == "breathing"
-        assert plugin_api._state["seq"] == 0
-        assert plugin_api._state["at"] == 0
-    # ohne seq und ohne echten at-Wert: Altchip-Pfad (seq-Guard), kein Zeitstempel
-    r = client.post("/report", json={"state": "working", "at": True})
-    assert r.status_code == 200
+def test_legacy_chip_accepts_monotone_seq():
+    assert client.post("/report", json={"state": "working", "seq": 11}).status_code == 200
     with plugin_api._lock:
         assert plugin_api._state["state"] == "working"
-        assert plugin_api._state["at"] == 0
+        assert plugin_api._state["seq"] == 11
+
+
+def test_bool_seq_is_not_a_counter():
+    """bool ist int-Subclass — True darf nie als seq durchrutschen."""
+    r = client.post("/report", json={"state": "working", "seq": True, "cid": "win-a"})
+    assert r.status_code == 503
 
 
 def test_report_503_when_not_bound():

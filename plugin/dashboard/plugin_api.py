@@ -5,13 +5,20 @@ Agent-Status per POST /report (Electron-Bridge authentifiziert automatisch).
 Dieses Backend cached den State und servt ihn loopback-only auf
 127.0.0.1:8799/status für die native Thinking-Orb-App.
 
-Regeln (Review #2, Grok):
+Regeln (Review #2, Grok; Mehr-Fenster-Überarbeitung 2026-12-14):
 - GET nur auf exakt /status (sonst 404) — kein Status-Leak auf beliebige Pfade.
 - Bind-Fail und Stale-seq sind HART: HTTP 503 (Vertrag in AGENTS.md) —
   Port-Squatting darf den Orb nie fremden State zeigen lassen.
-- Monotone `seq` vom Chip: Out-of-Order-Reports werden verworfen. Alte Chips
-  ohne seq werden nur akzeptiert, solange noch nie eine seq gesehen wurde
-  (sonst umgeht ein seq-loser Report den Race-Guard).
+- `seq` ist pro CLIENT (Fenster/Tab/Ansicht) monoton: der Chip schickt eine
+  `cid`; der Guard vergleicht seq NUR gegen denselben cid. Ein fensterlokaler
+  Zähler gegen einen globalen zu prüfen sperrt sonst das zweite Fenster
+  dauerhaft aus (5.380× 503, 2026-12-14).
+- Clients verfallen nach _CLIENT_TTL_S ohne Report (Heartbeat ist 5 s). Der
+  veröffentlichte State ist die Zusammenführung aller lebenden Clients:
+  Agent-Aktivität schlägt Leerlauf (_ACTIVE_RANK) — ein Fenster, das den Agent
+  arbeiten sieht, darf nicht von einem leeren Fenster überschrieben werden.
+- Altchips ohne `cid` fallen auf den alten globalen seq-Guard zurück; eine seq
+  wird dort nur akzeptiert, solange das Feld noch nie gesehen wurde.
 - Der Orb lügt nie: ohne gültigen Report bleibt der letzte State bestehen.
 
 Mood-Dimension (2026-08-19): Der Orb zeigt neben der Aktivität auch eine
@@ -28,6 +35,7 @@ calm zurück. Kein manuelles Zurücksetzen mehr nötig (vergessener Mood
 lügt nie dauerhaft).
 """
 import json
+import os
 import subprocess
 import sys
 import threading
@@ -90,7 +98,20 @@ def _orb_start() -> None:
 def _orb_stop() -> None:
     subprocess.run(["pkill", "-x", _ORB_PROC], capture_output=True)
 
-_state = {"state": "breathing", "seq": 0, "at": 0, "mood": "calm", "mood_set_at": 0.0, "attention": 0}
+_state = {"state": "breathing", "seq": 0, "mood": "calm", "mood_set_at": 0.0, "attention": 0}
+# Ein Eintrag pro meldendem Client: {"seq": int, "state": str, "seen": float}
+_clients: dict[str, dict] = {}
+# Heartbeat ist 5 s — ein Client, der 20 s schweigt, ist weg (Fenster zu, Tab
+# eingeschlafen). Sonst klebt der Orb ewig auf dem State eines toten Fensters.
+_CLIENT_TTL_S = 20.0
+# Zusammenführung mehrerer lebender Clients: Agent-Aktivität schlägt Leerlauf.
+# Ein Fenster, das den Agent arbeiten sieht, sagt die Wahrheit über den Agent;
+# ein leeres Fenster würde sie sonst im Heartbeat-Takt überschreiben (Flattern).
+_ACTIVE_RANK = {
+    "working": 0, "solving": 0, "searching": 0, "composing": 0,
+    "listening": 1, "connecting": 1,
+    "breathing": 2,
+}
 _lock = threading.Lock()
 _bound = False
 _httpd: ThreadingHTTPServer | None = None
@@ -109,6 +130,20 @@ def _decay_mood() -> None:
         _state["mood_set_at"] = now
 
 
+def _merge_state(now: float) -> str:
+    """State über alle lebenden Clients — Aktivität vor Leerlauf, sonst der
+    jüngste Report. Muss unter _lock aufgerufen werden."""
+    for cid, c in list(_clients.items()):
+        if now - c["seen"] > _CLIENT_TTL_S:
+            del _clients[cid]
+    best: tuple[tuple[int, float], str] | None = None
+    for c in _clients.values():
+        key = (_ACTIVE_RANK.get(c["state"], 3), -c["seen"])
+        if best is None or key < best[0]:
+            best = (key, c["state"])
+    return best[1] if best else "breathing"
+
+
 class _Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         # NUR exakt /status — kein Trailing-Slash, kein Query-String (Leak-Frei)
@@ -117,6 +152,8 @@ class _Handler(BaseHTTPRequestHandler):
             return
         with _lock:
             _decay_mood()
+            if _clients:  # tote Clients aussortieren, auch ohne neuen Report
+                _state["state"] = _merge_state(time.monotonic())
             body = json.dumps({"state": _state["state"], "mood": _state["mood"],
                                "attention": _state["attention"]}).encode()
         self.send_response(200)
@@ -179,7 +216,11 @@ def _serve() -> None:
 
 # Import-Side-Effect bewusst: das Backend lebt im serve-Prozess, wird genau
 # einmal importiert und nie entladen; idempotent gegen Doppel-Import.
-threading.Thread(target=_serve, daemon=True).start()
+# THINKING_ORB_DISABLE_LOOPBACK=1 schaltet ihn ab — die Tests brauchen keinen
+# echten Port (der laufende Orb hält 8799, der Bind-Fehler kippte sonst über den
+# finally-Zweig `_bound` mitten in die Route-Tests: Flaky-Test, 2026-12-14).
+if os.environ.get("THINKING_ORB_DISABLE_LOOPBACK") != "1":
+    threading.Thread(target=_serve, daemon=True).start()
 
 
 def _reject(reason: str) -> JSONResponse:
@@ -199,34 +240,34 @@ async def report(request: Request):
     if state not in _ALLOWED:
         return JSONResponse({"ok": False}, status_code=400)
     seq = data.get("seq")
-    at = data.get("at")
-    # Neuer Chip (meldet `at`): Ordnungsgröße ist die ANKUNFTSZEIT hier am Server.
-    # Begründung (live gebissen 2026-12-14, 5.380x 503 "stale"): jedes Fenster /
-    # jede Ansicht ist eine eigene Modul-Instanz mit eigenem seq-Zähler — ein
-    # fensterlokaler seq ist kein globaler Ordnungswert, das zweite Fenster
-    # wurde dauerhaft verworfen. Und eine Client-Uhr taugt auch nicht: falsch
-    # gestellt (Handy ohne NTP, VM) pachtet sie den State oder wird dauerhaft
-    # abgelehnt. Eine Uhr (die des Servers) ordnet, Ankunft = Frische. Die
-    # 5s-Heartbeats korrigieren jede Anomalie binnen Sekunden; loopback-lokal
-    # gibt es keine nennenswerte Nachlieferung, die das verfälschen könnte.
-    has_at = isinstance(at, (int, float)) and not isinstance(at, bool) and at > 0
-    now_ms = int(time.time() * 1000)
+    cid = data.get("cid")
+    now = time.monotonic()
     with _lock:
-        if has_at:
-            _state["at"] = float(now_ms)
-            # seq nur nach oben nachführen (Diagnose/Tiebreaker), nie verwerfend.
-            if isinstance(seq, int) and not isinstance(seq, bool) and seq > _state["seq"]:
-                _state["seq"] = seq
-        elif seq is None:
-            # Alte Chips ohne seq: nur solange das Fenster noch nie eine seq
-            # gesehen hat — danach wäre ein seq-loser Report ein Race-Bruch.
-            if _state["seq"] != 0:
-                return _reject("stale")
-        elif not isinstance(seq, int) or isinstance(seq, bool) or seq < _state["seq"]:
-            return _reject("stale")  # Out-of-Order verwerfen
+        if isinstance(cid, str) and cid:
+            # Neuer Chip: seq gilt PRO Client. Innerhalb eines Fensters bleibt
+            # der harte Guard (Out-of-Order → 503, Vertrag), zwischen Fenstern
+            # wird nichts mehr gegeneinander geprüft — jeder Zähler zählt nur
+            # gegen sich selbst. Vorher sperrte ein zweites Fenster sich selbst
+            # dauerhaft aus (5.380× 503, 2026-12-14).
+            if not isinstance(seq, int) or isinstance(seq, bool):
+                return _reject("stale")  # ohne gültige seq kein Ordnungswert
+            current = _clients.get(cid)
+            if current is not None and seq < current["seq"]:
+                return _reject("stale")  # echter Nachzügler desselben Clients
+            _clients[cid] = {"seq": seq, "state": state, "seen": now}
+            _state["state"] = _merge_state(now)
         else:
-            _state["seq"] = seq
-        _state["state"] = state
+            # Altchip-Pfad (kein cid): globaler seq-Guard wie bisher.
+            if seq is None:
+                # Reports ohne seq: nur solange noch nie eine seq gesehen wurde
+                # — danach wäre ein seq-loser Report ein Race-Bruch.
+                if _state["seq"] != 0:
+                    return _reject("stale")
+            elif not isinstance(seq, int) or isinstance(seq, bool) or seq < _state["seq"]:
+                return _reject("stale")  # Out-of-Order verwerfen
+            else:
+                _state["seq"] = seq
+            _state["state"] = state
         # Attention-Signal (Antwort final geschrieben, vom Chip): nur positive
         # Werte übernehmen. Heartbeat-/State-Reports ohne attention lassen den
         # letzten Wert bestehen — die App pulst nur bei Änderung.

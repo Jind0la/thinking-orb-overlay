@@ -13,9 +13,10 @@ Stack: Swift (Cocoa/CoreGraphics, kein Xcode-Projekt — `native/build-app.sh`)
   State-Morphing (0,8 s Smoothstep), Poller (in-Flight-Guard), Menübar-Icon
 - `native/build-app.sh` — Compile (universal) + Bundle + Signing
 - `native/thinking-orb.sh` — Start/Stop
-- `plugin/dashboard/plugin_api.py` — Backend: /report (seq-Guard) + Loopback
-  127.0.0.1:8799/status (nur /status, hartes Bind-Flag)
-- `plugin/plugin.js` — Statusbar-Chip: host.state → /report (monotone seq)
+- `plugin/dashboard/plugin_api.py` — Backend: /report (seq-Guard PRO Client,
+  State-Zusammenführung, Client-TTL) + Loopback 127.0.0.1:8799/status
+  (nur /status, hartes Bind-Flag)
+- `plugin/plugin.js` — Statusbar-Chip: host.state → /report (seq pro `cid`)
 - `tests/` — pytest (Backend) + node (deriveState-Mapping)
 
 ## Tooling
@@ -29,6 +30,13 @@ Stack: Swift (Cocoa/CoreGraphics, kein Xcode-Projekt — `native/build-app.sh`)
 
 - **Der Orb lügt nie:** bei Verbindungsfehler letzten State behalten; Backend
   verweigert Stale-seq und nicht-gebundenen Port hart (503).
+- **Stale-seq gilt PRO Client:** der Chip schickt eine `cid` (ein Fenster/Tab =
+  ein Client), der Guard vergleicht seq nur gegen denselben Client. Ein
+  fensterlokaler Zähler gegen einen globalen zu prüfen sperrt das zweite
+  Fenster dauerhaft aus (5.380× 503, 2026-12-14).
+- **Mehrere Fenster:** der veröffentlichte State ist die Zusammenführung aller
+  lebenden Clients (TTL 20 s): Agent-Aktivität schlägt Leerlauf, sonst gewinnt
+  der jüngste Report — kein Flattern zwischen zwei Fenstern.
 - Fenster: rahmenlos, transparent, kein Focus-Steal (`orderFrontRegardless`),
   Escape-Hatch über Menübar-Icon (Durchklick-Toggle ist sonst Lockout).
 - Manueller State im Menü pinnt; „Live folgen" gibt an den Poller zurück.

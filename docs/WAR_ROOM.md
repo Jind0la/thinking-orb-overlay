@@ -43,52 +43,54 @@ dich repräsentieren").
 
 ## Laufende Tasks
 
-- [x] Swift-App: Fenster + Engine-Port + Polling + Menü (gebaut, kompiliert, signiert, läuft — Orb sichtbar über Desktop, Vision-verifiziert)
-- [x] Plugin-Backend `/status` (127.0.0.1:8799) + JS-Chip meldet Status (Code fertig, Harness grün)
-- [x] **Live-Test bestanden**: `{"state":"working"}` während Agent busy — Kette läuft Ende-zu-Ende
-- [x] Grok-Review Runde 1+2+3: Blocker+Majors abgearbeitet, Tests in-repo → **MERGE-READY**
-- [x] **GEMERGT auf main + gepusht (2026-08-19)** — Branch feat/overlay-app ist die Feature-Historie
-- [x] Live-Phasen (Gateway-Events), Pin-Indikator, seq-Reload-Lockout-Fix
-- [x] **Mood-Dimension**: Backend `/mood` + mood in `/status`, App-Farben/Speed/Puls/Menü, Tests (12 passed), Build+Sign OK, App neu gestartet (PID läuft)
-- [x] Skill `orb-mood` angelegt (Palette + Verhalten)
+- [x] Swift-App: Fenster + Engine-Port + Polling + Menü (signiert, läuft, Vision-
+  verifiziert) + Backend `/status` + JS-Chip — **Live-Kette Ende-zu-Ende grün**
+- [x] Grok-Review 1+2+3 (Blocker+Majors weg) → **GEMERGT auf main + gepusht**
+  (2026-08-19, feat/overlay-app = Feature-Historie); Live-Phasen (Gateway-Events),
+  Pin-Indikator, seq-Fix
+- [x] **Mood-Dimension**: Backend `/mood` + mood in `/status`, App-Farben/Puls/
+  Menü (Tests 12, Build+Sign OK); Skill `orb-mood` (Palette + Verhalten) angelegt
 - [x] **Attention-Pulse** (2026-08-19): Chip meldet message.complete → Partikel
   atmen + Farbverlauf rotiert (Glow-Lab-iteriert; 21 Tests, Build+Sign OK).
-  GEMERGT via feat/attention-pulse (Cross-Review ausgesetzt, Grok-CLI defekt).
+  GEMERGT per --no-ff via feat/attention-pulse; Cross-Review einmalig ausgesetzt
+  (Grok-CLI 7× gescheitert, Nimar-OK), Minors #1/#3/#5 gefixt, #4 dokumentiert.
 - [x] **Chip-Toggle** (2026-08-20, User: „keinen Button um die Orb an und aus zu
   schalten"): der Orb-Chip SELBST ist der Toggle (`/app/status`, `/app/start`,
-  `/app/stop`, pgrep/pkill -x, nie -f); App aus = Chip gedimmt. GEMERGT via
-  feat/orb-toggle (28 Tests, Nimar-Live-OK, main 53a69f3).
-
+  `/app/stop`, pgrep/pkill -x, nie -f; `useQuery` 5s + `useMutation` mit
+  FRISCH-Status); App aus = Chip gedimmt. GEMERGT per --no-ff (28 Tests,
+  Nimar-Live-OK, main 53a69f3), Cross-Review ausgesetzt (Grok-CLI defekt).
 - [ ] **seq-Multi-Fenster-Bug** (2026-12-14): zweites Desktop-Fenster meldete
-  dauerhaft 503 "stale" (5.380× in `desktop.log`), weil der fensterlokale
-  seq-Zähler als globaler Ordnungswert missbraucht wurde. Fix auf Branch
-  `fix/seq-multi-window`: Chip sendet `at` (ms epoch), Backend ordnet nach
-  **Ankunftszeit** (eine Uhr, keine Client-Uhr, kein Fenster-Lockout);
-  seq-Guard bleibt nur für Altchips ohne `at`. 34 pytest + derive grün.
+  dauerhaft 503 "stale" (5.380× in `desktop.log`) — der fensterlokale seq-Zähler
+  wurde gegen einen globalen geprüft. Branch `fix/seq-multi-window`: Chip sendet
+  `cid`, Backend führt seq-Guard **pro Client** + Client-TTL 20 s und
+  veröffentlicht die Zusammenführung (Aktivität vor Leerlauf). 37 pytest +
+  deriveState grün. Review-Runde 1 (Opus) fand zwei Regressionen der ersten
+  Fassung (Flattern zwischen Fenstern, Out-of-Order still akzeptiert) → Design
+  umgebaut, nicht gemergt.
 
 ## Erkenntnisse 2026-12-14 (seq / mehrere Fenster)
 
 - **Ein Modul-Globals pro Fenster:** `_seq` lebt pro Modul-Instanz, zwei
-  Fenster haben zwei Zählerstände. Wer seq als gemeinsamen Ordnungswert nutzt,
+  Fenster haben zwei Zählerstände. Wer seq als globalen Ordnungswert nutzt,
   sperrt das Fenster mit dem kleineren Startwert für immer aus (endlose 503,
-  Orb folgt nur einem Fenster). Auch `Date.now() % 1e9` war nur ein Pflaster
-  (läuft alle ~11,6 Tage über → Lockout kehrt zurück).
-- **Client-Uhren taugen nicht als Ordnung** (Handy ohne NTP, VM, schlafender
-  Tab pachten den State oder werden dauerhaft abgelehnt) → die
-  Server-Ankunftszeit ordnet, `at` bleibt Diagnose.
+  Orb folgt nur einem Fenster). `Date.now() % 1e9` war nur ein Pflaster (läuft
+  alle ~11,6 Tage über → Lockout kehrt zurück).
+- **Weder Client-Uhr noch Ankunftszeit ordnen sauber:** falsch gestellte Uhr
+  (Handy ohne NTP) pachtet den State oder wird abgelehnt; „letzte Ankunft
+  gewinnt" flattert bei zwei Fenstern mit unterschiedlicher `busy`-Sicht.
+  Ordnung läuft **pro Client** (cid + seq), die Zusammenführung braucht eine
+  Rangfolge: Aktivität vor Leerlauf, dann jüngster Report.
 - **Test-Env-Falle:** `uv run` erbt `VIRTUAL_ENV`/`PYTHONPATH` der Hermes-Session
-  (python3.14, kaputtes `pydantic_core`). Tests laufen mit
-  `env -u VIRTUAL_ENV -u PYTHONPATH uv run --python 3.12 --no-project --with
-  "pytest,httpx,fastapi" pytest tests/ -q`.
-
-## Erkenntnisse 2026-08-20 (Chip-Toggle)
-
-- Backend braucht Cmd+Q, Chip Hot-Reload-fähig; Chip IST der Toggle
-  (Dimmung, title nie); Path=`__slots__` → `_ORB_BIN` patchen.
-- Loopback 8799 = nur /status+/mood; /app-Routen via Bridge (ctx.rest) —
-  curl 8799 404 = normal.
+  (python3.14, kaputtes `pydantic_core`) → `env -u VIRTUAL_ENV -u PYTHONPATH uv
+  run --python 3.12 --no-project --with "pytest,httpx,fastapi" pytest tests/ -q`.
+  Und: `THINKING_ORB_DISABLE_LOOPBACK=1` (Tests binden kein 8799 — der Bind-
+  Fehler des Import-Threads kippte sonst `_bound` mitten in die Route-Tests).
 
 ## Erkenntnisse 2026-08-19 (Build-Lauf)
+
+- Chip-Toggle: Backend braucht Cmd+Q, Chip ist Hot-Reload-fähig; Path=`__slots__`
+  → `_ORB_BIN` patchen. Loopback 8799 = nur /status+/mood, /app-Routen via
+  Bridge (ctx.rest) — `curl 8799/app/status` 404 ist normal.
 
 - Pet-Format verworfen (s. Entscheidungen); Overlay-App = der Weg.
 - **Hot-Reload lädt nach einem Load-Fehler nicht neu** → App-Neustart nötig
@@ -140,9 +142,8 @@ dich repräsentieren").
 
 ## Gaps / Bekannte Grenzen
 
-- Status-Bridge lebt im Hermes-serve-Prozess → App ohne laufende Desktop-App
-  bekommt keinen Status (gewollt: „an Hermes gebunden passt schon").
+- Status-Bridge lebt im serve-Prozess → App ohne Desktop-App hat keinen Status
+  (gewollt: „an Hermes gebunden passt schon").
 - Durchklick-Modus (ignoresMouseEvents) + Bewegen im selben Modus = Konflikt;
-  v1: Toggle im Menü, Bewegen nur bei „interaktiv".
-- weaving/shaping nur manuell erreichbar (Chip erzeugt sie nie) — gewollt
-  reserviert, kein Action-Punkt.
+  v1: Toggle im Menü, Bewegen nur bei „interaktiv". weaving/shaping sind nur
+  manuell erreichbar (Chip erzeugt sie nie) — gewollt reserviert.
