@@ -5,13 +5,25 @@ Agent-Status per POST /report (Electron-Bridge authentifiziert automatisch).
 Dieses Backend cached den State und servt ihn loopback-only auf
 127.0.0.1:8799/status für die native Thinking-Orb-App.
 
-Regeln (Review #2, Grok):
+Regeln (Review #2, Grok; Mehr-Fenster-Überarbeitung 2026-12-14):
 - GET nur auf exakt /status (sonst 404) — kein Status-Leak auf beliebige Pfade.
 - Bind-Fail und Stale-seq sind HART: HTTP 503 (Vertrag in AGENTS.md) —
   Port-Squatting darf den Orb nie fremden State zeigen lassen.
-- Monotone `seq` vom Chip: Out-of-Order-Reports werden verworfen. Alte Chips
-  ohne seq werden nur akzeptiert, solange noch nie eine seq gesehen wurde
-  (sonst umgeht ein seq-loser Report den Race-Guard).
+- `seq` ist pro CLIENT (Fenster/Tab/Ansicht) monoton: der Chip schickt eine
+  `cid`; der Guard vergleicht seq NUR gegen denselben cid. Ein fensterlokaler
+  Zähler gegen einen globalen zu prüfen sperrt sonst das zweite Fenster
+  dauerhaft aus (5.380× 503, 2026-12-14).
+- Clients verfallen nach _CLIENT_TTL_S ohne Report (Heartbeat 5 s). Der
+  veröffentlichte State ist die Zusammenführung aller lebenden Clients: die
+  SPEZIFISCHSTE Aktivität gewinnt (_ACTIVE_RANK — composing > solving >
+  searching > working, connecting zuerst), nicht "wer zuletzt meldete"; sonst
+  überschreibt jeder Heartbeat des ungenaueren Fensters die bessere Phase.
+- Altchips ohne `cid` laufen als EIN gemeinsamer Client `__legacy__` ohne
+  seq-Ordering: mehrere alte Fenster teilen die Identität, ein Guard wäre dort
+  genau der Lockout-Bug. Ohne seq meldet jeder Client als eigener Eintrag.
+- `attention` (Puls bei fertiger Antwort) ist vom Merge entkoppelt und wird über
+  `_ATTENTION_DEDUPE_MS` dedupliziert: mehrere Fenster melden dieselbe Antwort
+  mit Millisekunden-Abstand, ein deutlich neuerer Timestamp ist eine neue.
 - Der Orb lügt nie: ohne gültigen Report bleibt der letzte State bestehen.
 
 Mood-Dimension (2026-08-19): Der Orb zeigt neben der Aktivität auch eine
@@ -28,6 +40,7 @@ calm zurück. Kein manuelles Zurücksetzen mehr nötig (vergessener Mood
 lügt nie dauerhaft).
 """
 import json
+import os
 import subprocess
 import sys
 import threading
@@ -90,7 +103,43 @@ def _orb_start() -> None:
 def _orb_stop() -> None:
     subprocess.run(["pkill", "-x", _ORB_PROC], capture_output=True)
 
-_state = {"state": "breathing", "seq": 0, "mood": "calm", "mood_set_at": 0.0, "attention": 0}
+_state = {"state": "breathing", "mood": "calm", "mood_set_at": 0.0, "attention": 0}
+# Ein Eintrag pro meldendem Client: {"seq": int, "state": str, "seen": float}
+_clients: dict[str, dict] = {}
+# Ein Puls pro fertiger Antwort: mehrere Fenster melden denselben
+# message.complete mit Millisekunden-Abstand. Alles innerhalb dieses Fensters gilt
+# als dasselbe Ereignis (die App pollt /status im Sekundentakt).
+_ATTENTION_DEDUPE_MS = 3000
+# Client ohne `cid` (Altchip) läuft als eigener Eintrag — so überschreibt er den
+# zusammengeführten State nicht direkt, sondern wird wie jeder andere gemergt.
+_CLIENT_LEGACY = "__legacy__"
+# Heartbeat ist 5 s. 12 s = zwei verpasste Heartbeats Toleranz — kurz genug, dass
+# die Geister-Identität eines Reloads (neue cid, alte cid verstummt) nicht lange
+# nachwirkt.
+_CLIENT_TTL_S = 12.0
+# Zusammenführung mehrerer lebender Clients — DETERMINISTISCH, nicht "wer zuletzt
+# meldet": die spezifischste Aktivität gewinnt, sonst würde jeder Heartbeat des
+# ungenaueren Fensters die bessere Phase überschreiben (Flattern im
+# Heartbeat-Takt, Grok-Review 2026-12-14). Niedriger Rang = gewinnt.
+# Die Ordnung folgt der Präzision der Ableitung, nicht der Wichtigkeit:
+# composing > solving > searching > working bildet sie ab
+# (Antwort schreiben ist spezifischer als "busy"). Bewusste Entscheidung:
+# "working" schlägt "listening" — ein Fenster, das den Agent arbeiten sieht, sagt
+# mehr als eines, das auf eine Freigabe wartet.
+_ACTIVE_RANK = {
+    "composing": 0,
+    "solving": 1,
+    "searching": 2,
+    "working": 3,
+    # connecting erst NACH echter Arbeit: `gateway` wird pro Fenster abgeleitet,
+    # ein Fenster mit abgerissenem Gateway darf echte Arbeit eines anderen nicht
+    # überdecken (Review 3). Gegenüber listening/breathing gewinnt es.
+    "connecting": 4,
+    "listening": 5,
+    "weaving": 6,
+    "shaping": 6,
+    "breathing": 7,
+}
 _lock = threading.Lock()
 _bound = False
 _httpd: ThreadingHTTPServer | None = None
@@ -109,6 +158,23 @@ def _decay_mood() -> None:
         _state["mood_set_at"] = now
 
 
+def _merge_state(now: float) -> tuple[str, str | None]:
+    """State über alle lebenden Clients: spezifischste Aktivität gewinnt, bei
+    gleichem Rang der jüngste Report. Liefert (state, gewinnende cid); die cid
+    dient nur der Diagnose — attention hängt bewusst NICHT daran. Unter _lock."""
+    for cid, c in list(_clients.items()):
+        if now - c["seen"] > _CLIENT_TTL_S:
+            del _clients[cid]
+    best: tuple[tuple[int, float], str, str] | None = None
+    for cid, c in _clients.items():
+        key = (_ACTIVE_RANK.get(c["state"], 99), -c["seen"])
+        if best is None or key < best[0]:
+            best = (key, cid, c["state"])
+    if best is None:
+        return "breathing", None
+    return best[2], best[1]
+
+
 class _Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         # NUR exakt /status — kein Trailing-Slash, kein Query-String (Leak-Frei)
@@ -117,6 +183,8 @@ class _Handler(BaseHTTPRequestHandler):
             return
         with _lock:
             _decay_mood()
+            if _clients:  # tote Clients aussortieren, auch ohne neuen Report
+                _state["state"] = _merge_state(time.monotonic())[0]
             body = json.dumps({"state": _state["state"], "mood": _state["mood"],
                                "attention": _state["attention"]}).encode()
         self.send_response(200)
@@ -179,7 +247,11 @@ def _serve() -> None:
 
 # Import-Side-Effect bewusst: das Backend lebt im serve-Prozess, wird genau
 # einmal importiert und nie entladen; idempotent gegen Doppel-Import.
-threading.Thread(target=_serve, daemon=True).start()
+# THINKING_ORB_DISABLE_LOOPBACK=1 schaltet ihn ab — die Tests brauchen keinen
+# echten Port (der laufende Orb hält 8799, der Bind-Fehler kippte sonst über den
+# finally-Zweig `_bound` mitten in die Route-Tests: Flaky-Test, 2026-12-14).
+if os.environ.get("THINKING_ORB_DISABLE_LOOPBACK") != "1":
+    threading.Thread(target=_serve, daemon=True).start()
 
 
 def _reject(reason: str) -> JSONResponse:
@@ -199,24 +271,44 @@ async def report(request: Request):
     if state not in _ALLOWED:
         return JSONResponse({"ok": False}, status_code=400)
     seq = data.get("seq")
+    cid = data.get("cid")
+    # Ohne cid meldet ein Altchip: er läuft als eigener Client-Eintrag, damit er
+    # den zusammengeführten State nicht direkt überschreibt (Review-Minor).
+    client_id = cid if isinstance(cid, str) and cid else _CLIENT_LEGACY
+    now = time.monotonic()
     with _lock:
-        if seq is None:
-            # Alte Chips ohne seq: nur solange das Fenster noch nie eine seq
-            # gesehen hat — danach wäre ein seq-loser Report ein Race-Bruch.
-            if _state["seq"] != 0:
+        current = _clients.get(client_id)
+        if client_id == _CLIENT_LEGACY:
+            # Altchip-Identität: mehrere alte Fenster TEILEN sie, also lässt sich
+            # nicht pro Fenster ordnen. Ein seq-Guard hier wäre genau der
+            # Lockout-Bug (5.380× 503, 2026-12-14) — deshalb ohne Ordering mergen.
+            # Relevanz ist ohnehin gering: Chip und Backend werden zusammen
+            # ausgeliefert, echte Altchips gibt es praktisch nicht.
+            seq = seq if isinstance(seq, int) and not isinstance(seq, bool) else 0
+        elif isinstance(seq, int) and not isinstance(seq, bool):
+            # Innerhalb EINES Clients bleibt der harte Guard (Vertrag):
+            # Out-of-Order → 503. Zwischen Clients wird nicht verglichen — ein
+            # fensterlokaler Zähler gegen einen globalen zu prüfen hat das
+            # zweite Fenster dauerhaft ausgesperrt (5.380× 503, 2026-12-14).
+            if current is not None and seq < current["seq"]:
                 return _reject("stale")
-        elif not isinstance(seq, int) or seq < _state["seq"]:
-            return _reject("stale")  # Out-of-Order verwerfen
         else:
-            _state["seq"] = seq
-        _state["state"] = state
-        # Attention-Signal (Antwort final geschrieben, vom Chip): nur positive
-        # Werte übernehmen. Heartbeat-/State-Reports ohne attention lassen den
-        # letzten Wert bestehen — die App pulst nur bei Änderung.
+            # Ohne seq kein Ordnungswert — als eigener Client ohne Ordering führen
+            # (der Merge ist rangbasiert, also unabhängig von der Ankunft).
+            seq = 0
+        _clients[client_id] = {"seq": seq, "state": state, "seen": now}
+        _state["state"] = _merge_state(now)[0]
+        # Attention-Signal (Antwort final geschrieben): bewusst NICHT an den
+        # Merge-Gewinner gekoppelt — sonst verschluckt ein Fenster mit "besserem"
+        # State die fertige Antwort des anderen. Dedupe stattdessen über die Zeit:
+        # beide Fenster sehen denselben message.complete mit ms-Abstand, ein
+        # deutlich neuerer Timestamp bedeutet eine neue Antwort (Review 3).
         att = data.get("attention")
         # bool ist kein Signal (Review-Minor #5): True ist int-Subclass,
         # würde sonst als 1 durchrutschen.
-        if isinstance(att, (int, float)) and not isinstance(att, bool) and att > 0:
+        if (isinstance(att, (int, float)) and not isinstance(att, bool) and att > 0
+                and (_state["attention"] == 0
+                     or att > _state["attention"] + _ATTENTION_DEDUPE_MS)):
             _state["attention"] = att
     return {"ok": True}
 
