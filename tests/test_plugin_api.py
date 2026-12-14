@@ -35,12 +35,12 @@ client = TestClient(_app)
 def isolated_backend_state():
     """Jeder Test startet mit bekanntem Zustand — keine Reihenfolge-Lotterie."""
     with plugin_api._lock:
-        plugin_api._state = {"state": "breathing", "seq": 0, "mood": "calm", "mood_set_at": 0.0, "attention": 0}
+        plugin_api._state = {"state": "breathing", "mood": "calm", "mood_set_at": 0.0, "attention": 0}
         plugin_api._clients.clear()
         plugin_api._bound = True
     yield
     with plugin_api._lock:
-        plugin_api._state = {"state": "breathing", "seq": 0, "mood": "calm", "mood_set_at": 0.0, "attention": 0}
+        plugin_api._state = {"state": "breathing", "mood": "calm", "mood_set_at": 0.0, "attention": 0}
         plugin_api._clients.clear()
         plugin_api._bound = True
 
@@ -51,7 +51,7 @@ def test_report_valid_state():
     assert r.json() == {"ok": True}
     with plugin_api._lock:
         assert plugin_api._state["state"] == "working"
-        assert plugin_api._state["seq"] == 1
+        assert plugin_api._clients[plugin_api._CLIENT_LEGACY]["seq"] == 1
 
 
 def test_report_invalid_state_rejected():
@@ -71,8 +71,8 @@ def test_report_invalid_json_rejected():
 def test_report_stale_seq_is_hard_503():
     """Out-of-Order: ältere seq → hart 503 (Vertrag AGENTS.md), State bleibt."""
     with plugin_api._lock:
-        plugin_api._state["state"] = "breathing"
-        plugin_api._state["seq"] = 10
+        plugin_api._clients[plugin_api._CLIENT_LEGACY] = {
+            "seq": 10, "state": "breathing", "seen": time.monotonic()}
     r = client.post("/report", json={"state": "working", "seq": 5})
     assert r.status_code == 503
     assert r.json() == {"ok": False, "error": "stale"}
@@ -116,16 +116,20 @@ def test_same_client_out_of_order_is_still_hard_503():
         assert plugin_api._clients["win-a"]["state"] == "working"
 
 
-def test_client_without_seq_is_rejected():
-    """Ohne gültige seq gibt es keinen Ordnungswert — harte 503, kein Raten."""
+def test_client_without_seq_is_accepted_without_ordering():
+    """Ohne seq gibt es keinen Ordnungswert — akzeptiert, weil der Merge zweier
+    Clients rangbasiert ist (nicht ankunftsabhängig). Nur INNERHALB eines
+    Clients braucht es seq für den Guard."""
     r = client.post("/report", json={"state": "working", "cid": "win-a"})
-    assert r.status_code == 503
-    assert r.json() == {"ok": False, "error": "stale"}
+    assert r.status_code == 200
+    with plugin_api._lock:
+        assert plugin_api._clients["win-a"]["seq"] == 0
+        assert plugin_api._state["state"] == "working"
 
 
 def test_merge_active_beats_idle_in_any_order():
     """Fenster A arbeitet, B ist leer → der Orb zeigt Arbeit, egal wer zuletzt
-    meldet (Review B1: kein Flattern zwischen zwei Fenstern)."""
+    meldet (Review B1)."""
     assert client.post("/report", json={"state": "working", "seq": 1, "cid": "win-a"}).status_code == 200
     assert client.post("/report", json={"state": "breathing", "seq": 1, "cid": "win-b"}).status_code == 200
     with plugin_api._lock:
@@ -134,15 +138,53 @@ def test_merge_active_beats_idle_in_any_order():
     assert client.post("/report", json={"state": "breathing", "seq": 2, "cid": "win-b"}).status_code == 200
     with plugin_api._lock:
         assert plugin_api._state["state"] == "working"
-    # A wird idle, B wartet auf Eingabe → jüngster Report derselben Rangstufe
-    assert client.post("/report", json={"state": "breathing", "seq": 2, "cid": "win-a"}).status_code == 200
-    assert client.post("/report", json={"state": "listening", "seq": 3, "cid": "win-b"}).status_code == 200
+
+
+def test_merge_specific_activity_wins_over_generic_busy():
+    """Grok-Review: innerhalb der Aktiv-Stufe darf nicht der jüngste Heartbeat
+    gewinnen. composing (Antwort wird geschrieben) schlägt ein generisches
+    working des anderen Fensters — in BEIDEN Reihenfolgen, sonst flattert der
+    Orb im 5s-Takt."""
+    assert client.post("/report", json={"state": "composing", "seq": 1, "cid": "win-a"}).status_code == 200
+    assert client.post("/report", json={"state": "working", "seq": 1, "cid": "win-b"}).status_code == 200
     with plugin_api._lock:
-        assert plugin_api._state["state"] == "listening"
+        assert plugin_api._state["state"] == "composing"
+    # B's nächster Heartbeat darf es nicht kippen
+    assert client.post("/report", json={"state": "working", "seq": 2, "cid": "win-b"}).status_code == 200
+    with plugin_api._lock:
+        assert plugin_api._state["state"] == "composing"
+    # Gegenrichtung: A meldet generisch, B spezifisch → B gewinnt
+    assert client.post("/report", json={"state": "working", "seq": 3, "cid": "win-a"}).status_code == 200
+    assert client.post("/report", json={"state": "searching", "seq": 3, "cid": "win-b"}).status_code == 200
+    with plugin_api._lock:
+        assert plugin_api._state["state"] == "searching"
+
+
+def test_merge_connecting_beats_listening():
+    """Kaputte Gateway-Verbindung ist die wichtigere Wahrheit als 'ich höre zu'."""
+    assert client.post("/report", json={"state": "listening", "seq": 1, "cid": "win-a"}).status_code == 200
+    assert client.post("/report", json={"state": "connecting", "seq": 1, "cid": "win-b"}).status_code == 200
+    with plugin_api._lock:
+        assert plugin_api._state["state"] == "connecting"
+
+
+def test_attention_only_from_winning_client():
+    """Zwei Fenster sehen dieselbe fertige Antwort — nur der Gewinner pulst."""
+    assert client.post("/report", json={"state": "composing", "seq": 1, "cid": "win-a"}).status_code == 200
+    # Verlierer-Fenster (generic working) meldet attention → wird ignoriert
+    assert client.post("/report", json={"state": "working", "seq": 1, "cid": "win-b",
+                                       "attention": 111}).status_code == 200
+    with plugin_api._lock:
+        assert plugin_api._state["attention"] == 0
+    # Gewinner meldet attention → zählt
+    assert client.post("/report", json={"state": "composing", "seq": 2, "cid": "win-a",
+                                       "attention": 222}).status_code == 200
+    with plugin_api._lock:
+        assert plugin_api._state["attention"] == 222
 
 
 def test_dead_client_state_expires_after_ttl():
-    """Ein Fenster, das 20 s schweigt, darf den Orb nicht festhalten."""
+    """Ein Fenster, das die TTL schweigt, darf den Orb nicht festhalten."""
     assert client.post("/report", json={"state": "working", "seq": 1, "cid": "win-a"}).status_code == 200
     assert client.post("/report", json={"state": "breathing", "seq": 1, "cid": "win-b"}).status_code == 200
     with plugin_api._lock:
@@ -171,20 +213,30 @@ def test_merge_without_any_client_is_breathing():
         server.server_close()
 
 
-def test_legacy_chip_without_cid_keeps_global_guard():
-    """Altchip (seq, keine cid) behält den alten globalen Guard (Vertrag)."""
+def test_legacy_chip_cannot_overwrite_a_live_client():
+    """Review-Minor: der Altchip läuft als eigener Client und überschreibt den
+    zusammengeführten State nicht direkt."""
+    assert client.post("/report", json={"state": "composing", "seq": 1, "cid": "win-a"}).status_code == 200
+    assert client.post("/report", json={"state": "breathing", "seq": 1}).status_code == 200  # Altchip
     with plugin_api._lock:
-        plugin_api._state["seq"] = 10
-    r = client.post("/report", json={"state": "working", "seq": 5})
+        assert plugin_api._clients[plugin_api._CLIENT_LEGACY]["state"] == "breathing"
+        assert plugin_api._state["state"] == "composing"   # Merge, keine Überschreibung
+
+
+def test_legacy_chip_keeps_its_own_seq_guard():
+    """Auch der Altchip hat seinen Guard — nur eben pro eigener Identität."""
+    assert client.post("/report", json={"state": "working", "seq": 10}).status_code == 200
+    r = client.post("/report", json={"state": "breathing", "seq": 5})
     assert r.status_code == 503
     assert r.json() == {"ok": False, "error": "stale"}
 
 
-def test_legacy_chip_accepts_monotone_seq():
-    assert client.post("/report", json={"state": "working", "seq": 11}).status_code == 200
-    with plugin_api._lock:
-        assert plugin_api._state["state"] == "working"
-        assert plugin_api._state["seq"] == 11
+def test_seqless_legacy_report_allowed_only_once_without_seq():
+    """Seq-loser Altchip: erlaubt, solange er nie eine seq geliefert hat."""
+    assert client.post("/report", json={"state": "connecting"}).status_code == 200
+    assert client.post("/report", json={"state": "working", "seq": 3}).status_code == 200
+    r = client.post("/report", json={"state": "breathing"})     # jetzt Guard-Bruch
+    assert r.status_code == 503
 
 
 def test_bool_seq_is_not_a_counter():

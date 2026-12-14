@@ -62,11 +62,11 @@ dich repräsentieren").
 - [ ] **seq-Multi-Fenster-Bug** (2026-12-14): zweites Desktop-Fenster meldete
   dauerhaft 503 "stale" (5.380× in `desktop.log`) — der fensterlokale seq-Zähler
   wurde gegen einen globalen geprüft. Branch `fix/seq-multi-window`: Chip sendet
-  `cid`, Backend führt seq-Guard **pro Client** + Client-TTL 20 s und
-  veröffentlicht die Zusammenführung (Aktivität vor Leerlauf). 37 pytest +
-  deriveState grün. Review-Runde 1 (Opus) fand zwei Regressionen der ersten
-  Fassung (Flattern zwischen Fenstern, Out-of-Order still akzeptiert) → Design
-  umgebaut, nicht gemergt.
+  `cid`, Backend führt seq-Guard **pro Client** + Client-TTL 12 s und
+  veröffentlicht die Zusammenführung **deterministisch nach Rang** (composing >
+  solving > searching > working > listening > breathing; connecting zuerst).
+  41 pytest + deriveState grün. Review 1 (Opus) fand Flattern + still akzeptiertes
+  Out-of-Order, Review 2 (Grok) Flattern IM Aktiv-Rang → beides umgebaut.
 
 ## Erkenntnisse 2026-12-14 (seq / mehrere Fenster)
 
@@ -75,11 +75,12 @@ dich repräsentieren").
   sperrt das Fenster mit dem kleineren Startwert für immer aus (endlose 503,
   Orb folgt nur einem Fenster). `Date.now() % 1e9` war nur ein Pflaster (läuft
   alle ~11,6 Tage über → Lockout kehrt zurück).
-- **Weder Client-Uhr noch Ankunftszeit ordnen sauber:** falsch gestellte Uhr
-  (Handy ohne NTP) pachtet den State oder wird abgelehnt; „letzte Ankunft
-  gewinnt" flattert bei zwei Fenstern mit unterschiedlicher `busy`-Sicht.
-  Ordnung läuft **pro Client** (cid + seq), die Zusammenführung braucht eine
-  Rangfolge: Aktivität vor Leerlauf, dann jüngster Report.
+- **Weder Client-Uhr noch Ankunftszeit ordnen sauber:** „letzte Ankunft
+  gewinnt" flattert, sobald zwei Fenster unterschiedlich präzise ableiten
+  (`busy` ist pro Fenster, `phaseState` ein Modul-Zähler). Ordnung läuft **pro
+  Client** (cid + seq); der Merge ist **rangbasiert und deterministisch**, nicht
+  ankunftsabhängig — auch innerhalb der Aktiv-Stufe (composing > solving >
+  searching > working).
 - **Test-Env-Falle:** `uv run` erbt `VIRTUAL_ENV`/`PYTHONPATH` der Hermes-Session
   (python3.14, kaputtes `pydantic_core`) → `env -u VIRTUAL_ENV -u PYTHONPATH uv
   run --python 3.12 --no-project --with "pytest,httpx,fastapi" pytest tests/ -q`.
@@ -101,9 +102,8 @@ dich repräsentieren").
 - swiftc: Parameter `pow` schattet globale pow() → umbenennen.
 - **ConnectionState ist `'open'`, nicht `'connected'`** (idle|connecting|open|
   closed|error) → Check auf `['open','connected','online']`.
-- **seq-Guard vs. Modul-Globals:** Reload startet den Zähler bei 0 → alle
-  Reports stale, Orb friert. Pflaster: `Date.now() % 1e9` + 5s-Heartbeat;
-  mit `at` (2026-12-14) strukturell erledigt.
+- **seq-Guard vs. Modul-Globals:** Reload startet den Zähler bei 0 → alle Reports
+  stale, Orb friert. Pflaster `Date.now() % 1e9`; mit `cid` endgültig erledigt.
 - NSLog wird als `<private>` redacted — `print()` (stderr) + Log-Datei nutzen.
 - **Mood-Farben:** Ink-Look bleibt, brightness = `dark ? 1-w : w`; Dark
   `0.4+0.6·(1-w)`, Light `0.3+0.7·w` (Sättigung dunkelt ab — Kurve kompensiert).

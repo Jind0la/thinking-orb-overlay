@@ -22,7 +22,10 @@ Stack: Swift (Cocoa/CoreGraphics, kein Xcode-Projekt — `native/build-app.sh`)
 ## Tooling
 
 - Build: `./native/build-app.sh` (Zertifikat „Agent Screen Dev")
-- Backend-Tests: `uv run --with "pytest,httpx,fastapi" pytest tests/ -q`
+- Backend-Tests: `env -u VIRTUAL_ENV -u PYTHONPATH -u UV_PROJECT_ENVIRONMENT uv run
+  --python 3.12 --no-project --with "pytest,httpx,fastapi" pytest tests/ -q`
+  (die Hermes-Session exportiert PYTHONPATH auf ein venv mit kaputtem
+  `pydantic_core`; die Tests setzen selbst `THINKING_ORB_DISABLE_LOOPBACK=1`)
 - Derive-Tests: `node tests/test_derive.mjs`
 - Start: `./native/thinking-orb.sh` / Stop: `./native/thinking-orb.sh stop`
 
